@@ -16,6 +16,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 lambda_client = boto3.client("lambda")
+_dynamodb = boto3.resource("dynamodb")
 
 # In-memory mapping of chat_id -> callback_id for pending iterate feedback.
 # When a user taps "Iterate", we store the callback_id here so that their
@@ -63,30 +64,33 @@ def _handle_callback_query(callback_query):
       - i:{short_callback_id}        (iterate)
       - g:{short_callback_id}:{phase} (go back)
 
-    The full callback_id is embedded in the message text as "cb:{full_id}".
+    The full callback_id is looked up from DynamoDB using the short_id.
     """
     callback_query_id = callback_query["id"]
     data = callback_query.get("data", "")
     chat_id = str(callback_query["message"]["chat"]["id"])
-    message_text = callback_query.get("message", {}).get("text", "")
-
-    # Extract full callback_id from the message text
-    full_callback_id = _extract_callback_id_from_text(message_text)
 
     parts = data.split(":")
+
+    if len(parts) < 2:
+        answer_callback_query(callback_query_id, "Unrecognized action.")
+        return
+
+    short_id = parts[1]
+    full_callback_id = _lookup_callback_id(short_id)
 
     if not full_callback_id:
         answer_callback_query(callback_query_id, "Could not find callback reference.")
         return
 
-    if len(parts) >= 2 and parts[0] == "a":
+    if parts[0] == "a":
         lambda_client.send_durable_execution_callback_success(
             CallbackId=full_callback_id,
             Result=json.dumps({"action": "approve"}),
         )
         answer_callback_query(callback_query_id, "Phase approved!")
 
-    elif len(parts) >= 2 and parts[0] == "i":
+    elif parts[0] == "i":
         _pending_feedback[chat_id] = full_callback_id
         answer_callback_query(callback_query_id, "Send your feedback as a reply.")
         send_telegram_message(
@@ -94,7 +98,7 @@ def _handle_callback_query(callback_query):
             "Please reply with your feedback for this phase.",
         )
 
-    elif len(parts) >= 3 and parts[0] == "g":
+    elif parts[0] == "g" and len(parts) >= 3:
         phase = parts[2]
         lambda_client.send_durable_execution_callback_success(
             CallbackId=full_callback_id,
@@ -121,19 +125,6 @@ def _handle_message(message):
     if not text:
         send_telegram_message(chat_id, HELP_MESSAGE)
         return
-
-    # Check if this is a reply to a message with inline keyboard buttons
-    reply_to = message.get("reply_to_message")
-    if reply_to:
-        reply_text = reply_to.get("text", "")
-        callback_id = _extract_callback_id_from_text(reply_text)
-        if callback_id:
-            lambda_client.send_durable_execution_callback_success(
-                CallbackId=callback_id,
-                Result=json.dumps({"action": "iterate", "feedback": text}),
-            )
-            send_telegram_message(chat_id, "Feedback sent! The phase will be revised.")
-            return
 
     # Check if there's a pending iterate feedback request for this chat
     if chat_id in _pending_feedback:
@@ -166,18 +157,16 @@ def _start_pipeline(chat_id, text):
     )
 
 
-def _extract_callback_id_from_text(text):
-    """Extract the full callback_id from a message containing 'cb:{id}'.
+def _lookup_callback_id(short_id):
+    """Look up the full callback_id from DynamoDB using the short_id.
 
-    The orchestrator embeds the full callback_id as a line like 'cb:{full_id}'
-    at the end of phase output messages.
-
-    Returns the callback_id or None.
+    Returns the full callback_id or None if not found.
     """
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("cb:"):
-            return line[3:]
+    table = _dynamodb.Table(os.environ["CALLBACK_MAPPING_TABLE"])
+    resp = table.get_item(Key={"short_id": short_id})
+    item = resp.get("Item")
+    if item:
+        return item["callback_id"]
     return None
 
 

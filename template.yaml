@@ -28,6 +28,35 @@ Resources:
       BuildMethod: python3.14
       BuildArchitecture: arm64
 
+  # ---- Callback ID Mapping ----
+  CallbackMappingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: short_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: short_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ---- Artifact Storage ----
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireArtifacts
+            Status: Enabled
+            ExpirationInDays: 90
+
   # ---- Orchestrator (Durable Function) ----
   OrchestratorFunction:
     Type: AWS::Serverless::Function
@@ -40,6 +69,10 @@ Resources:
       AutoPublishAlias: live
       Policies:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicDurableExecutionRolePolicy
+        - S3CrudPolicy:
+            BucketName: !Ref ArtifactBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallbackMappingTable
         - LambdaInvokePolicy:
             FunctionName: !Ref ResearchAgentFunction
         - LambdaInvokePolicy:
@@ -69,6 +102,8 @@ Resources:
           DEMO_CODE_FUNCTION_NAME: !Ref DemoCodeAgentFunction
           SCRIPT_DRAFT_FUNCTION_NAME: !Ref ScriptDraftAgentFunction
           SCRIPT_EDIT_FUNCTION_NAME: !Ref ScriptEditAgentFunction
+          ARTIFACT_BUCKET: !Ref ArtifactBucket
+          CALLBACK_MAPPING_TABLE: !Ref CallbackMappingTable
           PUB_VER: 20
 
   # ---- Telegram Bot ----
@@ -86,6 +121,8 @@ Resources:
             Path: /webhook
             Method: POST
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CallbackMappingTable
         - Version: '2012-10-17'
           Statement:
             - Effect: Allow
@@ -104,6 +141,7 @@ Resources:
         Variables:
           TELEGRAM_BOT_TOKEN: '{{resolve:secretsmanager:content-prep-agent/telegram-bot-token}}'
           ORCHESTRATOR_FUNCTION_NAME: !Ref OrchestratorFunction.Alias
+          CALLBACK_MAPPING_TABLE: !Ref CallbackMappingTable
 
   # ---- Research Agent (Lambda) ----
   ResearchAgentFunction:

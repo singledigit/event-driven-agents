@@ -19,6 +19,7 @@ from models import Phase, PipelineRun, TaskClassification
 from task_router import classify_task, ClassificationError
 from phase_runner import invoke_phase_agent_async
 from telegram_notifier import notify_telegram
+from artifact_store import upload_artifact
 
 
 # Ordered pipeline phases
@@ -74,9 +75,9 @@ def create_pipeline_run_step(step_ctx: StepContext, chat_id: str, topic: str, sc
 
 
 @durable_step
-def send_telegram_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, callback_id: str = "") -> None:
+def send_telegram_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, callback_id: str = "", artifact_url: str = "") -> None:
     """Send a message to Telegram. Reusable for all notifications."""
-    notify_telegram(chat_id=chat_id, phase=phase, output=output, callback_id=callback_id)
+    notify_telegram(chat_id=chat_id, phase=phase, output=output, callback_id=callback_id, artifact_url=artifact_url)
 
 
 # ---- Pure helpers (deterministic, no side effects) ----
@@ -210,13 +211,20 @@ def handler(event: dict, context: DurableContext) -> dict:
                 "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
             }
 
+        # Upload artifact to S3 and get presigned URL
+        artifact_url = context.step(
+            func=lambda step_ctx, _rid=run_id, _p=phase.value, _o=output: upload_artifact(run_id=_rid, phase=_p, output=_o),
+            name=f"{phase.value}/upload-artifact",
+        )
+
         # Human review loop
         while True:
             _phase = phase.value
             _output = output
+            _artifact_url = artifact_url
 
-            def _send_for_review(callback_id: str, ctx, _p=_phase, _o=_output):
-                notify_telegram(chat_id=chat_id, phase=_p, output=_o, callback_id=callback_id)
+            def _send_for_review(callback_id: str, ctx, _p=_phase, _o=_output, _url=_artifact_url):
+                notify_telegram(chat_id=chat_id, phase=_p, output=_o, callback_id=callback_id, artifact_url=_url)
 
             review_name = f"{phase.value}/review" if iteration == 0 else f"{phase.value}/review-{iteration}"
             callback_result = context.wait_for_callback(
@@ -278,6 +286,12 @@ def handler(event: dict, context: DurableContext) -> dict:
                         "failed_phase": phase.value,
                         "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
                     }
+
+                # Upload revised artifact
+                artifact_url = context.step(
+                    func=lambda step_ctx, _rid=run_id, _p=phase.value, _o=output: upload_artifact(run_id=_rid, phase=_p, output=_o),
+                    name=f"{phase.value}/upload-artifact-revision-{iteration}",
+                )
 
             elif action == "go_back":
                 target = callback_result.get("target_phase", "")

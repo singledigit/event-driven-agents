@@ -1,14 +1,20 @@
 """Telegram notifier for sending phase outputs and callback buttons to users."""
 
+import html
 import json
 import os
+import time
 import urllib.request
 import urllib.error
 import urllib.parse
 from typing import Optional
 
+import boto3
+
 from models import Phase
 
+
+_dynamodb = boto3.resource("dynamodb")
 
 # Phase pipeline sequence
 _PHASE_SEQUENCE = [
@@ -80,11 +86,18 @@ def _build_inline_keyboard(callback_id: str, phase: str) -> dict:
     """Build Telegram inline keyboard with Approve, Iterate, and Go Back buttons.
 
     Telegram limits callback_data to 64 bytes. We use a short prefix of the
-    callback_id and store the full ID in the message text for lookup.
+    callback_id and store the full ID in DynamoDB for lookup.
     """
     previous = get_previous_phase(phase)
-    # Truncate callback_id to fit Telegram's 64-byte callback_data limit
     short_id = callback_id[:40]
+
+    # Store short_id → full callback_id in DynamoDB (TTL 30 days)
+    table = _dynamodb.Table(os.environ["CALLBACK_MAPPING_TABLE"])
+    table.put_item(Item={
+        "short_id": short_id,
+        "callback_id": callback_id,
+        "ttl": int(time.time()) + 30 * 24 * 3600,
+    })
 
     buttons = [
         [
@@ -105,7 +118,8 @@ def _build_inline_keyboard(callback_id: str, phase: str) -> dict:
 
 
 def _send_telegram_message(
-    chat_id: str, text: str, reply_markup: Optional[dict] = None
+    chat_id: str, text: str, reply_markup: Optional[dict] = None,
+    parse_mode: Optional[str] = None,
 ) -> dict:
     """Send a message via the Telegram Bot API sendMessage endpoint."""
     bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -115,6 +129,8 @@ def _send_telegram_message(
         "chat_id": chat_id,
         "text": text,
     }
+    if parse_mode is not None:
+        payload["parse_mode"] = parse_mode
     if reply_markup is not None:
         payload["reply_markup"] = json.dumps(reply_markup)
 
@@ -132,17 +148,20 @@ def _send_telegram_message(
 
 
 def notify_telegram(
-    chat_id: str, phase: str, output: dict, callback_id: str
+    chat_id: str, phase: str, output: dict, callback_id: str,
+    artifact_url: str = "",
 ) -> None:
     """Send phase output to user via Telegram Bot API.
 
     Formats output for mobile readability, splits long messages into
     sequential chunks (each <= 4096 chars) with part number headers,
     and attaches inline keyboard buttons to the last chunk only.
+    Optionally includes a presigned URL link to the full markdown artifact.
     """
     formatted = format_phase_output(phase, output)
-    # Reserve space for part headers "[Part X/Y]\n" (~16 chars) and cb footer "\n\ncb:{id}" (~170 chars)
-    chunks = split_message(formatted, max_length=3800)
+
+    # Reserve space for part headers "[Part X/Y]\n" (~16 chars)
+    chunks = split_message(formatted, max_length=4000)
 
     if not chunks:
         chunks = [format_phase_output(phase, {})]
@@ -151,21 +170,41 @@ def notify_telegram(
     if not callback_id:
         for chunk in chunks:
             _send_telegram_message(chat_id, chunk)
+        if artifact_url:
+            phase_label = phase.replace("_", " ").title()
+            _send_telegram_message(
+                chat_id,
+                f'📄 <a href="{html.escape(artifact_url)}">View full {phase_label} output</a>',
+                parse_mode="HTML",
+            )
         return
 
     keyboard = _build_inline_keyboard(callback_id, phase)
 
-    # Append the full callback_id as a hidden reference line for the telegram bot
-    cb_footer = f"\n\ncb:{callback_id}"
-
     if len(chunks) == 1:
-        _send_telegram_message(chat_id, chunks[0] + cb_footer, reply_markup=keyboard)
+        if artifact_url:
+            phase_label = phase.replace("_", " ").title()
+            link_line = f'\n\n📄 <a href="{html.escape(artifact_url)}">View full {phase_label} output</a>'
+            _send_telegram_message(
+                chat_id, html.escape(chunks[0]) + link_line,
+                reply_markup=keyboard, parse_mode="HTML",
+            )
+        else:
+            _send_telegram_message(chat_id, chunks[0], reply_markup=keyboard)
     else:
         total = len(chunks)
         for i, chunk in enumerate(chunks):
             part_header = f"[Part {i + 1}/{total}]\n"
             message_text = part_header + chunk
             if i == total - 1:
-                _send_telegram_message(chat_id, message_text + cb_footer, reply_markup=keyboard)
+                _send_telegram_message(chat_id, message_text, reply_markup=keyboard)
             else:
                 _send_telegram_message(chat_id, message_text)
+        # Send artifact link as a separate message to avoid HTML splitting issues
+        if artifact_url:
+            phase_label = phase.replace("_", " ").title()
+            _send_telegram_message(
+                chat_id,
+                f'📄 <a href="{html.escape(artifact_url)}">View full {phase_label} output</a>',
+                parse_mode="HTML",
+            )
