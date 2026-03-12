@@ -1,0 +1,222 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Content Prep Agent - Multi-phase content preparation pipeline for video production
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures:
+      - arm64
+    Timeout: 900
+    MemorySize: 2048
+    Tracing: Active
+    Layers:
+      - !Ref StrandsLayer
+
+Resources:
+  # ---- Shared Strands Layer ----
+  StrandsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: strands-agents
+      ContentUri: layers/strands/
+      CompatibleRuntimes:
+        - python3.14
+      CompatibleArchitectures:
+        - arm64
+    Metadata:
+      BuildMethod: python3.14
+      BuildArchitecture: arm64
+
+  # ---- Orchestrator (Durable Function) ----
+  OrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/orchestrator/
+      Handler: app.handler
+      DurableConfig:
+        ExecutionTimeout: 2592000
+        RetentionPeriodInDays: 30
+      AutoPublishAlias: live
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicDurableExecutionRolePolicy
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ResearchAgentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref OutlineAgentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref DemoCodeAgentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ScriptDraftAgentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ScriptEditAgentFunction
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: '{{resolve:secretsmanager:content-prep-agent/telegram-bot-token}}'
+          RESEARCH_FUNCTION_NAME: !Ref ResearchAgentFunction
+          OUTLINE_FUNCTION_NAME: !Ref OutlineAgentFunction
+          DEMO_CODE_FUNCTION_NAME: !Ref DemoCodeAgentFunction
+          SCRIPT_DRAFT_FUNCTION_NAME: !Ref ScriptDraftAgentFunction
+          SCRIPT_EDIT_FUNCTION_NAME: !Ref ScriptEditAgentFunction
+          PUB_VER: 20
+
+  # ---- Telegram Bot ----
+  TelegramBotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/telegram-bot/
+      Handler: app.handler
+      Timeout: 30
+      Layers: []
+      Events:
+        Webhook:
+          Type: Api
+          Properties:
+            Path: /webhook
+            Method: POST
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${OrchestratorFunction}
+                - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${OrchestratorFunction}:*
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource:
+                - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${OrchestratorFunction}:*
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: '{{resolve:secretsmanager:content-prep-agent/telegram-bot-token}}'
+          ORCHESTRATOR_FUNCTION_NAME: !Ref OrchestratorFunction.Alias
+
+  # ---- Research Agent (Lambda) ----
+  ResearchAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/research-agent/
+      Handler: app.handler
+      Timeout: 900
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+
+  # ---- Outline Agent (Lambda) ----
+  OutlineAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/outline-agent/
+      Handler: app.handler
+      Timeout: 900
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+
+  # ---- Demo Code Agent (Lambda) ----
+  DemoCodeAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/demo-code-agent/
+      Handler: app.handler
+      Timeout: 900
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+
+  # ---- Script Draft Agent (Lambda) ----
+  ScriptDraftAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/script-draft-agent/
+      Handler: app.handler
+      Timeout: 900
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+
+  # ---- Script Edit Agent (Lambda) ----
+  ScriptEditAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/script-edit-agent/
+      Handler: app.handler
+      Timeout: 900
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*
+
+Outputs:
+  WebhookUrl:
+    Description: Telegram webhook URL
+    Value: !Sub https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/webhook
+  OrchestratorFunctionArn:
+    Description: Orchestrator function ARN
+    Value: !GetAtt OrchestratorFunction.Arn
+  OrchestratorAliasArn:
+    Description: Orchestrator alias ARN (use this for durable invocations)
+    Value: !Ref OrchestratorFunction.Alias

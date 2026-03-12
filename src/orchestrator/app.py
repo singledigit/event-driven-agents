@@ -1,0 +1,293 @@
+"""Orchestrator handler with durable execution for the Content Prep Agent pipeline.
+
+Coordinates the full content preparation pipeline: classify task, execute phases
+in sequence (research → outline → demo_code → script_draft → script_edit),
+with human-in-the-loop gates at each phase boundary via Telegram.
+"""
+
+import json
+
+from aws_durable_execution_sdk_python import (
+    durable_execution,
+    durable_step,
+    DurableContext,
+    StepContext,
+)
+from aws_durable_execution_sdk_python.config import Duration, WaitForCallbackConfig
+
+from models import Phase, PipelineRun, TaskClassification
+from task_router import classify_task, ClassificationError
+from phase_runner import invoke_phase_agent_async
+from telegram_notifier import notify_telegram
+
+
+# Ordered pipeline phases
+PHASE_SEQUENCE = [
+    Phase.RESEARCH,
+    Phase.OUTLINE,
+    Phase.DEMO_CODE,
+    Phase.SCRIPT_DRAFT,
+    Phase.SCRIPT_EDIT,
+]
+
+
+# ---- Durable Steps (decorated for automatic naming and reuse) ----
+
+
+@durable_step
+def classify_task_step(step_ctx: StepContext, user_message: str) -> dict:
+    """Classify the user message into a pipeline configuration."""
+    try:
+        tc = classify_task(user_message)
+        return {
+            "ok": True,
+            "result": {
+                "topic": tc.topic,
+                "scope": tc.scope,
+                "start_phase": tc.start_phase.value,
+                "parameters": tc.parameters,
+            },
+        }
+    except ClassificationError as exc:
+        return {"ok": False, "reason": str(exc)}
+
+
+@durable_step
+def create_pipeline_run_step(step_ctx: StepContext, chat_id: str, topic: str, scope: str, start_phase: str, parameters: dict) -> dict:
+    """Create a PipelineRun and return its serializable state."""
+    classification = TaskClassification(
+        topic=topic, scope=scope,
+        start_phase=Phase(start_phase), parameters=parameters,
+    )
+    run = PipelineRun(
+        chat_id=chat_id,
+        classification=classification,
+        current_phase=classification.start_phase,
+    )
+    return {
+        "run_id": run.run_id,
+        "chat_id": run.chat_id,
+        "start_phase": start_phase,
+        "created_at": run.created_at,
+        "status": run.status,
+    }
+
+
+@durable_step
+def send_telegram_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, callback_id: str = "") -> None:
+    """Send a message to Telegram. Reusable for all notifications."""
+    notify_telegram(chat_id=chat_id, phase=phase, output=output, callback_id=callback_id)
+
+
+# ---- Pure helpers (deterministic, no side effects) ----
+
+
+def _build_phase_input(phase, classification, phase_outputs):
+    """Build the input dict for a given phase based on previous phase outputs."""
+    base = {
+        "topic": classification.topic,
+        "parameters": classification.parameters,
+    }
+
+    if phase == Phase.RESEARCH:
+        return base
+    if phase == Phase.OUTLINE:
+        return {**base, "research": phase_outputs.get(Phase.RESEARCH, {})}
+    if phase == Phase.DEMO_CODE:
+        return {**base, "outline": phase_outputs.get(Phase.OUTLINE, {})}
+    if phase == Phase.SCRIPT_DRAFT:
+        return {
+            **base,
+            "outline": phase_outputs.get(Phase.OUTLINE, {}),
+            "demo_code": phase_outputs.get(Phase.DEMO_CODE, {}),
+        }
+    if phase == Phase.SCRIPT_EDIT:
+        return {**base, "draft_script": phase_outputs.get(Phase.SCRIPT_DRAFT, {})}
+    return base
+
+
+def _invoke_agent_and_wait(context: DurableContext, phase: str, phase_input: dict, iteration: int = 0):
+    """Invoke a phase agent async and wait for its callback.
+
+    Returns the agent output dict, or a dict with _error on failure.
+    """
+    def _submit(callback_id: str, ctx, _phase=phase, _input=phase_input):
+        invoke_phase_agent_async(_phase, _input, callback_id)
+
+    wait_name = f"{phase}/agent" if iteration == 0 else f"{phase}/agent-revision-{iteration}"
+
+    try:
+        output = context.wait_for_callback(
+            submitter=_submit,
+            name=wait_name,
+            config=WaitForCallbackConfig(timeout=Duration.from_hours(1)),
+        )
+    except Exception:
+        return {"_error": True, "phase": phase}
+
+    if isinstance(output, str):
+        output = json.loads(output)
+
+    return output
+
+
+# ---- Main handler ----
+
+
+@durable_execution
+def handler(event: dict, context: DurableContext) -> dict:
+    """Main orchestrator entry point."""
+    chat_id = event.get("chat_id", "")
+    user_message = event.get("user_message", "")
+
+    # Step 1: Classify the task
+    classify_result = context.step(classify_task_step(user_message))
+
+    if not classify_result["ok"]:
+        context.step(send_telegram_step(
+            chat_id=chat_id,
+            phase="clarification",
+            output={
+                "message": "I couldn't figure out a video topic from that message. "
+                           "Please send a new message with a clearer description of "
+                           "what you'd like to create content about.",
+            },
+        ))
+        return {"status": "unclassifiable", "reason": classify_result["reason"]}
+
+    cr = classify_result["result"]
+    classification = TaskClassification(
+        topic=cr["topic"], scope=cr["scope"],
+        start_phase=Phase(cr["start_phase"]), parameters=cr["parameters"],
+    )
+
+    # Step 2: Create the pipeline run
+    run = context.step(create_pipeline_run_step(
+        chat_id=chat_id,
+        topic=cr["topic"], scope=cr["scope"],
+        start_phase=cr["start_phase"], parameters=cr["parameters"],
+    ))
+
+    run_id = run["run_id"]
+    start_phase = Phase(run["start_phase"])
+
+    # Step 3: Send pipeline confirmation
+    context.step(send_telegram_step(
+        chat_id=chat_id,
+        phase="pipeline_start",
+        output={
+            "run_id": run_id,
+            "topic": classification.topic,
+            "start_phase": start_phase.value,
+            "scope": classification.scope,
+        },
+    ))
+
+    # Step 4: Execute phases in sequence
+    start_idx = PHASE_SEQUENCE.index(start_phase)
+    phases_to_run = PHASE_SEQUENCE[start_idx:]
+    phase_outputs = {}
+    current_idx = 0
+
+    while current_idx < len(phases_to_run):
+        phase = phases_to_run[current_idx]
+        phase_input = _build_phase_input(phase, classification, phase_outputs)
+        iteration = 0
+
+        # Run the agent async — it calls back when done
+        output = _invoke_agent_and_wait(context, phase.value, phase_input)
+        if output is None or (isinstance(output, dict) and output.get("_error")):
+            context.step(send_telegram_step(
+                chat_id=chat_id, phase=phase.value,
+                output={
+                    "status": "failed", "run_id": run_id, "phase": phase.value,
+                    "message": f"Phase '{phase.value}' failed. Pipeline {run_id} stopped.",
+                },
+            ))
+            return {
+                "run_id": run_id, "status": "failed",
+                "failed_phase": phase.value,
+                "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
+            }
+
+        # Human review loop
+        while True:
+            _phase = phase.value
+            _output = output
+
+            def _send_for_review(callback_id: str, ctx, _p=_phase, _o=_output):
+                notify_telegram(chat_id=chat_id, phase=_p, output=_o, callback_id=callback_id)
+
+            review_name = f"{phase.value}/review" if iteration == 0 else f"{phase.value}/review-{iteration}"
+            callback_result = context.wait_for_callback(
+                submitter=_send_for_review,
+                name=review_name,
+                config=WaitForCallbackConfig(timeout=Duration.from_days(30)),
+            )
+
+            if isinstance(callback_result, str):
+                callback_result = json.loads(callback_result)
+
+            action = callback_result.get("action", "approve")
+
+            if action == "approve":
+                phase_outputs[phase] = output
+                current_idx += 1
+
+                if current_idx < len(phases_to_run):
+                    next_phase = phases_to_run[current_idx]
+                    approved_label = phase.value.replace("_", " ").title()
+                    next_label = next_phase.value.replace("_", " ").title()
+                    context.step(send_telegram_step(
+                        chat_id=chat_id, phase="status",
+                        output={"message": f"✅ {approved_label} approved. Starting {next_label}..."},
+                    ))
+                else:
+                    context.step(send_telegram_step(
+                        chat_id=chat_id, phase="status",
+                        output={"message": f"🎉 All phases complete! Pipeline {run_id} finished."},
+                    ))
+                break
+
+            elif action == "iterate":
+                feedback = callback_result.get("feedback", "")
+                iteration += 1
+
+                phase_label = phase.value.replace("_", " ").title()
+                context.step(send_telegram_step(
+                    chat_id=chat_id, phase="status",
+                    output={"message": f"🔄 Revising {phase_label} with your feedback..."},
+                ))
+
+                iterate_input = {
+                    **phase_input,
+                    "previous_output": output,
+                    "feedback": feedback,
+                }
+                output = _invoke_agent_and_wait(context, phase.value, iterate_input, iteration=iteration)
+                if output is None or (isinstance(output, dict) and output.get("_error")):
+                    context.step(send_telegram_step(
+                        chat_id=chat_id, phase=phase.value,
+                        output={
+                            "status": "failed", "run_id": run_id, "phase": phase.value,
+                            "message": f"Phase '{phase.value}' failed during revision. Pipeline {run_id} stopped.",
+                        },
+                    ))
+                    return {
+                        "run_id": run_id, "status": "failed",
+                        "failed_phase": phase.value,
+                        "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
+                    }
+
+            elif action == "go_back":
+                target = callback_result.get("target_phase", "")
+                target_phase = Phase(target)
+                if target_phase in [p for p in phases_to_run[:current_idx]]:
+                    current_idx = phases_to_run.index(target_phase)
+                break
+
+    return {
+        "run_id": run_id,
+        "status": "completed",
+        "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
+    }
