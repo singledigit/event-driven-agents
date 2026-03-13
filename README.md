@@ -5,6 +5,33 @@ An event-driven content preparation pipeline for long-form video production. Orc
 ## Architecture
 
 ```mermaid
+graph TD
+    TG[Telegram] --> APIGW[API Gateway]
+    APIGW --> TBot[Telegram Bot<br/>Lambda]
+    TBot --> Orch[Orchestrator<br/>Lambda Durable Function]
+    Orch --> RA[Research Agent<br/>Lambda]
+    Orch --> OA[Outline Agent<br/>Lambda]
+    Orch --> DCA[Demo Code Agent<br/>Lambda]
+    Orch --> SDA[Script Draft Agent<br/>Lambda]
+    Orch --> SEA[Script Edit Agent<br/>Lambda]
+    RA --> BR[Amazon Bedrock]
+    OA --> BR
+    DCA --> BR
+    SDA --> BR
+    SEA --> BR
+    Orch --> BR
+    Orch --> TG
+
+    TBot --> DDB[(DynamoDB<br/>CallbackMappingTable)]
+    Orch --> DDB
+    Orch --> S3[(S3<br/>ArtifactBucket)]
+```
+
+All Lambdas run on ARM64 with Python 3.14 and share a Strands Agents layer. The orchestrator is a Lambda Durable Function — it sleeps at zero compute cost while waiting for agent callbacks and human approvals (up to 30 days).
+
+## Workflow
+
+```mermaid
 sequenceDiagram
     participant U as User (Telegram)
     participant TB as Telegram Bot Lambda
@@ -17,8 +44,21 @@ sequenceDiagram
 
     Note over O: classify_task_step
     Note over O: create_pipeline_run_step
-    Note over O: send_telegram_step (confirmation)
     O->>U: Pipeline started
+
+    Note over O: wait_for_callback (approval-mode-choice)
+    O->>U: "Review Each Phase" or "Approve All" buttons
+    Note over O: 💤 Sleeping (zero compute)
+
+    alt Review Each Phase
+        U->>TB: Tap 🔍 Review Each Phase
+        TB->>O: callback_success ({mode: review})
+        O->>U: "🔍 Review mode enabled"
+    else Approve All
+        U->>TB: Tap ✅ Approve All
+        TB->>O: callback_success ({mode: auto})
+        O->>U: "⏩ Auto-approve enabled"
+    end
 
     loop For each phase (research → outline → demo_code → script_draft → script_edit)
         Note over O: wait_for_callback ({phase}/agent)
@@ -28,27 +68,31 @@ sequenceDiagram
         A->>O: send_durable_execution_callback_success (result)
         Note over O: Resumes
 
-        Note over O: wait_for_callback ({phase}/review)
-        O->>U: Phase output + Approve/Iterate/Go Back buttons
-        Note over O: 💤 Sleeping (zero compute)
+        alt Auto-approve mode
+            O->>U: Phase output (no buttons) + "⏩ auto-approved"
+            Note over O: Moves to next phase immediately
+        else Review mode
+            Note over O: wait_for_callback ({phase}/review)
+            O->>U: Phase output + Approve/Iterate/Go Back buttons
+            Note over O: 💤 Sleeping (zero compute)
 
-        alt Approve
-            U->>TB: Tap ✅ Approve
-            TB->>O: callback_success ({action: approve})
-            Note over O: send_telegram_step
-            O->>U: "✅ Phase approved. Starting next..."
-        else Iterate
-            U->>TB: Tap 🔄 Iterate + send feedback
-            TB->>O: callback_success ({action: iterate, feedback})
-            O->>U: "🔄 Revising with your feedback..."
-            Note over O: wait_for_callback ({phase}/agent-revision-N)
-            O->>A: Async invoke + feedback + callback_id
-            A->>O: callback_success (revised result)
-            Note over O: Back to review loop
-        else Go Back
-            U->>TB: Tap ⬅️ Go Back
-            TB->>O: callback_success ({action: go_back, target_phase})
-            Note over O: Jump to target phase
+            alt Approve
+                U->>TB: Tap ✅ Approve
+                TB->>O: callback_success ({action: approve})
+                O->>U: "✅ Phase approved. Starting next..."
+            else Iterate
+                U->>TB: Tap 🔄 Iterate + send feedback
+                TB->>O: callback_success ({action: iterate, feedback})
+                O->>U: "🔄 Revising with your feedback..."
+                Note over O: wait_for_callback ({phase}/agent-revision-N)
+                O->>A: Async invoke + feedback + callback_id
+                A->>O: callback_success (revised result)
+                Note over O: Back to review loop
+            else Go Back
+                U->>TB: Tap ⬅️ Go Back
+                TB->>O: callback_success ({action: go_back, target_phase})
+                Note over O: Jump to target phase
+            end
         end
     end
 
@@ -59,15 +103,19 @@ The orchestrator never blocks waiting for agents. Each agent is invoked asynchro
 
 ## Pipeline Flow
 
-For each phase (research → outline → demo_code → script_draft → script_edit):
+Before any phase runs, the user chooses an approval mode:
+
+- **Review Each Phase**: approve/iterate/go-back after every phase (default interactive experience)
+- **Approve All**: all phases run back-to-back with results sent to Telegram but no approval gates
+
+Then for each phase (research → outline → demo_code → script_draft → script_edit):
 
 1. Orchestrator enters `wait_for_callback` and fires the agent Lambda async with the callback ID
 2. Agent Lambda runs its Bedrock call, parses the result
 3. Agent Lambda calls `send_durable_execution_callback_success` with the output
-4. Orchestrator resumes, enters another `wait_for_callback` for human review
-5. Sends output to Telegram with Approve / Iterate / Go Back buttons
-6. User taps a button → Telegram Bot calls `send_durable_execution_callback_success`
-7. Orchestrator resumes:
+4. Orchestrator resumes and uploads the artifact to S3
+5. **If auto-approve**: sends output to Telegram without buttons, moves to next phase
+6. **If review mode**: sends output with Approve / Iterate / Go Back buttons, waits for user
    - **Approve**: stores output, notifies user, moves to next phase
    - **Iterate**: notifies user, re-invokes agent with feedback
    - **Go Back**: jumps to a previous phase
@@ -81,9 +129,11 @@ The orchestrator names every durable operation for traceability:
 | `classify_task_step` | `@durable_step` | Classify user message via Haiku 4.5 |
 | `create_pipeline_run_step` | `@durable_step` | Create run ID and initial state |
 | `send_telegram_step` | `@durable_step` | All Telegram notifications |
+| `send_telegram_info_step` | `@durable_step` | Phase output without buttons (auto-approve) |
+| `approval-mode-choice` | `wait_for_callback` | Upfront review vs auto-approve choice |
 | `{phase}/agent` | `wait_for_callback` | Async agent invocation |
 | `{phase}/agent-revision-{n}` | `wait_for_callback` | Agent re-invocation after feedback |
-| `{phase}/review` | `wait_for_callback` | Human review gate |
+| `{phase}/review` | `wait_for_callback` | Human review gate (review mode only) |
 | `{phase}/review-{n}` | `wait_for_callback` | Review after nth revision |
 
 ## Prerequisites
@@ -136,12 +186,12 @@ curl -X POST "https://api.telegram.org/bot${YOUR_BOT_TOKEN}/setWebhook" \
 ## Usage
 
 1. **Send a topic** to your Telegram bot
-2. **Research phase** runs → you get results with Approve / Iterate / Go Back buttons
-3. **Approve** to move forward, **Iterate** to provide feedback and revise, **Go Back** to redo a previous phase
-4. Repeat through outline → demo code → script draft → script edit
-5. After approving the final edit, the pipeline completes
+2. **Choose approval mode**: "Review Each Phase" for interactive control, or "Approve All" to let it run unattended
+3. **If review mode**: each phase shows results with Approve / Iterate / Go Back buttons
+4. **If auto-approve**: phases run back-to-back, results are sent to Telegram without buttons
+5. After the final phase, the pipeline completes
 
-You can also reply directly to any phase output message with feedback text.
+You can also reply directly to any phase output message with feedback text (review mode).
 
 ## Project Structure
 
@@ -155,6 +205,7 @@ You can also reply directly to any phase output message with feedback text.
 │   │   ├── task_router.py        # Topic classification (Haiku 4.5)
 │   │   ├── phase_runner.py       # Async Lambda invocation
 │   │   ├── telegram_notifier.py  # Send outputs + callback buttons
+│   │   ├── artifact_store.py     # S3 artifact upload + presigned URLs
 │   │   ├── models.py             # Shared data models
 │   │   └── requirements.txt
 │   ├── telegram-bot/             # Webhook handler
