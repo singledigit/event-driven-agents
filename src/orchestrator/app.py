@@ -18,7 +18,7 @@ from aws_durable_execution_sdk_python.config import Duration, WaitForCallbackCon
 from models import Phase, PipelineRun, TaskClassification
 from task_router import classify_task, ClassificationError
 from phase_runner import invoke_phase_agent_async
-from telegram_notifier import notify_telegram
+from telegram_notifier import notify_telegram, notify_telegram_info, send_approval_mode_prompt
 from artifact_store import upload_artifact
 
 
@@ -78,6 +78,12 @@ def create_pipeline_run_step(step_ctx: StepContext, chat_id: str, topic: str, sc
 def send_telegram_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, callback_id: str = "", artifact_url: str = "") -> None:
     """Send a message to Telegram. Reusable for all notifications."""
     notify_telegram(chat_id=chat_id, phase=phase, output=output, callback_id=callback_id, artifact_url=artifact_url)
+
+
+@durable_step
+def send_telegram_info_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, artifact_url: str = "") -> None:
+    """Send phase output to Telegram without approval buttons (auto-approve mode)."""
+    notify_telegram_info(chat_id=chat_id, phase=phase, output=output, artifact_url=artifact_url)
 
 
 # ---- Pure helpers (deterministic, no side effects) ----
@@ -172,7 +178,7 @@ def handler(event: dict, context: DurableContext) -> dict:
     run_id = run["run_id"]
     start_phase = Phase(run["start_phase"])
 
-    # Step 3: Send pipeline confirmation
+    # Step 3: Send pipeline confirmation and ask for approval mode
     context.step(send_telegram_step(
         chat_id=chat_id,
         phase="pipeline_start",
@@ -183,6 +189,32 @@ def handler(event: dict, context: DurableContext) -> dict:
             "scope": classification.scope,
         },
     ))
+
+    # Step 3b: Wait for user to choose approval mode
+    def _send_mode_prompt(callback_id: str, ctx):
+        send_approval_mode_prompt(chat_id=chat_id, callback_id=callback_id, topic=classification.topic)
+
+    mode_result = context.wait_for_callback(
+        submitter=_send_mode_prompt,
+        name="approval-mode-choice",
+        config=WaitForCallbackConfig(timeout=Duration.from_days(30)),
+    )
+
+    if isinstance(mode_result, str):
+        mode_result = json.loads(mode_result)
+
+    auto_approve = mode_result.get("mode") == "auto"
+
+    if auto_approve:
+        context.step(send_telegram_step(
+            chat_id=chat_id, phase="status",
+            output={"message": "⏩ Auto-approve enabled. All phases will run back-to-back. Results will be sent as they complete."},
+        ))
+    else:
+        context.step(send_telegram_step(
+            chat_id=chat_id, phase="status",
+            output={"message": "🔍 Review mode. You'll approve each phase before the next one starts."},
+        ))
 
     # Step 4: Execute phases in sequence
     start_idx = PHASE_SEQUENCE.index(start_phase)
@@ -216,6 +248,28 @@ def handler(event: dict, context: DurableContext) -> dict:
             func=lambda step_ctx, _rid=run_id, _p=phase.value, _o=output: upload_artifact(run_id=_rid, phase=_p, output=_o),
             name=f"{phase.value}/upload-artifact",
         )
+
+        # Auto-approve path: send output without buttons, move to next phase
+        if auto_approve:
+            context.step(send_telegram_info_step(
+                chat_id=chat_id, phase=phase.value, output=output, artifact_url=artifact_url,
+            ))
+            phase_outputs[phase] = output
+            current_idx += 1
+
+            if current_idx < len(phases_to_run):
+                next_phase = phases_to_run[current_idx]
+                next_label = next_phase.value.replace("_", " ").title()
+                context.step(send_telegram_step(
+                    chat_id=chat_id, phase="status",
+                    output={"message": f"Starting {next_label}..."},
+                ))
+            else:
+                context.step(send_telegram_step(
+                    chat_id=chat_id, phase="status",
+                    output={"message": f"🎉 All phases complete! Pipeline {run_id} finished."},
+                ))
+            continue
 
         # Human review loop
         while True:

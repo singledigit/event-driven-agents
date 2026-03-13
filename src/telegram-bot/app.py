@@ -60,9 +60,11 @@ def _handle_callback_query(callback_query):
     """Route callback queries from inline keyboard buttons.
 
     Callback data formats (short prefixes to fit Telegram's 64-byte limit):
-      - a:{short_callback_id}        (approve)
-      - i:{short_callback_id}        (iterate)
-      - g:{short_callback_id}:{phase} (go back)
+      - a:{short_callback_id}                (approve)
+      - i:{short_callback_id}                (iterate)
+      - g:{short_callback_id}:{phase}        (go back)
+      - mode_review:{short_callback_id}      (review each phase)
+      - mode_auto:{short_callback_id}        (auto-approve all)
 
     The full callback_id is looked up from DynamoDB using the short_id.
     """
@@ -74,6 +76,33 @@ def _handle_callback_query(callback_query):
 
     if len(parts) < 2:
         answer_callback_query(callback_query_id, "Unrecognized action.")
+        return
+
+    # Approval-mode choice (upfront, before phases start)
+    if parts[0] == "mode_review":
+        short_id = parts[1]
+        full_callback_id = _lookup_callback_id(short_id)
+        if not full_callback_id:
+            answer_callback_query(callback_query_id, "Could not find callback reference.")
+            return
+        lambda_client.send_durable_execution_callback_success(
+            CallbackId=full_callback_id,
+            Result=json.dumps({"mode": "review"}),
+        )
+        answer_callback_query(callback_query_id, "Review mode selected.")
+        return
+
+    if parts[0] == "mode_auto":
+        short_id = parts[1]
+        full_callback_id = _lookup_callback_id(short_id)
+        if not full_callback_id:
+            answer_callback_query(callback_query_id, "Could not find callback reference.")
+            return
+        lambda_client.send_durable_execution_callback_success(
+            CallbackId=full_callback_id,
+            Result=json.dumps({"mode": "auto"}),
+        )
+        answer_callback_query(callback_query_id, "Auto-approve enabled!")
         return
 
     short_id = parts[1]

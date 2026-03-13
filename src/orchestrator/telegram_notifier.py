@@ -208,3 +208,70 @@ def notify_telegram(
                 f'📄 <a href="{html.escape(artifact_url)}">View full {phase_label} output</a>',
                 parse_mode="HTML",
             )
+
+
+def build_approval_mode_keyboard(callback_id: str) -> dict:
+    """Build inline keyboard for the upfront approval-mode choice.
+
+    Two options: review each phase one at a time, or auto-approve all.
+    """
+    short_id = callback_id[:40]
+
+    table = _dynamodb.Table(os.environ["CALLBACK_MAPPING_TABLE"])
+    table.put_item(Item={
+        "short_id": short_id,
+        "callback_id": callback_id,
+        "ttl": int(time.time()) + 30 * 24 * 3600,
+    })
+
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔍 Review Each Phase", "callback_data": f"mode_review:{short_id}"},
+                {"text": "✅ Approve All", "callback_data": f"mode_auto:{short_id}"},
+            ]
+        ]
+    }
+
+
+def send_approval_mode_prompt(chat_id: str, callback_id: str, topic: str) -> None:
+    """Send the upfront approval-mode choice to the user before phases start."""
+    keyboard = build_approval_mode_keyboard(callback_id)
+    text = (
+        f"📋 Pipeline ready for: {topic}\n\n"
+        "How would you like to handle phase approvals?\n\n"
+        "🔍 Review Each Phase — you'll approve/iterate after each phase\n"
+        "✅ Approve All — phases run back-to-back, results sent to you without waiting"
+    )
+    _send_telegram_message(chat_id, text, reply_markup=keyboard)
+
+
+def notify_telegram_info(
+    chat_id: str, phase: str, output: dict, artifact_url: str = "",
+) -> None:
+    """Send phase output to Telegram without approval buttons (auto-approve mode).
+
+    Same formatting as notify_telegram but no inline keyboard.
+    Includes an auto-approved status indicator.
+    """
+    formatted = format_phase_output(phase, output)
+    chunks = split_message(formatted, max_length=4000)
+
+    if not chunks:
+        chunks = [format_phase_output(phase, {})]
+
+    for i, chunk in enumerate(chunks):
+        if len(chunks) > 1:
+            chunk = f"[Part {i + 1}/{len(chunks)}]\n" + chunk
+        _send_telegram_message(chat_id, chunk)
+
+    if artifact_url:
+        phase_label = phase.replace("_", " ").title()
+        _send_telegram_message(
+            chat_id,
+            f'📄 <a href="{html.escape(artifact_url)}">View full {phase_label} output</a>',
+            parse_mode="HTML",
+        )
+
+    phase_label = phase.replace("_", " ").title()
+    _send_telegram_message(chat_id, f"⏩ {phase_label} auto-approved.")
