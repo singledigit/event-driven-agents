@@ -140,36 +140,51 @@ def _build_phase_input(phase, classification, phase_outputs):
     return base
 
 
+_AGENT_MAX_RETRIES = 3
+
+
 def _invoke_agent_and_wait(context: DurableContext, phase: str, phase_input: dict, iteration: int = 0):
     """Invoke a phase agent async and wait for its callback.
 
+    Retries up to _AGENT_MAX_RETRIES times on failure before giving up.
     Returns the agent output dict, or a dict with _error on failure.
     """
-    def _submit(callback_id: str, ctx, _phase=phase, _input=phase_input):
-        invoke_phase_agent_async(_phase, _input, callback_id)
+    last_error = None
 
-    wait_name = f"{phase}/agent" if iteration == 0 else f"{phase}/agent-revision-{iteration}"
+    for attempt in range(_AGENT_MAX_RETRIES):
+        def _submit(callback_id: str, ctx, _phase=phase, _input=phase_input):
+            invoke_phase_agent_async(_phase, _input, callback_id)
 
-    try:
-        output = context.wait_for_callback(
-            submitter=_submit,
-            name=wait_name,
-            config=WaitForCallbackConfig(timeout=Duration.from_hours(1)),
-        )
-    except CallbackError as error:
-        if error.error_type == "Timeout":
-            context.logger.warn(f"Agent callback timed out for phase '{phase}' (iteration {iteration})")
+        if iteration == 0:
+            wait_name = f"{phase}/agent" if attempt == 0 else f"{phase}/agent-retry-{attempt}"
         else:
-            context.logger.error(f"Agent callback failed for phase '{phase}': {error}")
-        return {"_error": True, "phase": phase, "error_type": getattr(error, "error_type", "unknown")}
-    except Exception as exc:
-        context.logger.error(f"Unexpected error waiting for phase '{phase}': {exc}")
-        return {"_error": True, "phase": phase}
+            wait_name = f"{phase}/agent-revision-{iteration}" if attempt == 0 else f"{phase}/agent-revision-{iteration}-retry-{attempt}"
 
-    if isinstance(output, str):
-        output = json.loads(output)
+        try:
+            output = context.wait_for_callback(
+                submitter=_submit,
+                name=wait_name,
+                config=WaitForCallbackConfig(timeout=Duration.from_minutes(15)),
+            )
 
-    return output
+            if isinstance(output, str):
+                output = json.loads(output)
+
+            return output
+
+        except CallbackError as error:
+            last_error = error
+            if error.error_type == "Timeout":
+                context.logger.warn(f"Agent callback timed out for phase '{phase}' (attempt {attempt + 1}/{_AGENT_MAX_RETRIES})")
+            else:
+                context.logger.error(f"Agent callback failed for phase '{phase}' (attempt {attempt + 1}/{_AGENT_MAX_RETRIES}): {error}")
+
+        except Exception as exc:
+            last_error = exc
+            context.logger.error(f"Unexpected error waiting for phase '{phase}' (attempt {attempt + 1}/{_AGENT_MAX_RETRIES}): {exc}")
+
+    context.logger.error(f"Phase '{phase}' failed after {_AGENT_MAX_RETRIES} attempts")
+    return {"_error": True, "phase": phase, "error_type": getattr(last_error, "error_type", "unknown")}
 
 
 # ---- Main handler ----

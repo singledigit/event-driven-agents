@@ -138,7 +138,7 @@ The orchestrator names every durable operation for traceability:
 
 ## Prerequisites
 
-- AWS CLI configured with a `demo` profile
+- AWS CLI configured with credentials (via default profile, named profile, or environment variables)
 - AWS SAM CLI (v1.153.1+)
 - Python 3.14
 - Bedrock cross-region inference profile access enabled for:
@@ -159,14 +159,14 @@ The orchestrator names every durable operation for traceability:
 ```bash
 aws secretsmanager create-secret \
   --name content-prep-agent/telegram-bot-token \
-  --secret-string "YOUR_BOT_TOKEN" \
-  --profile demo
+  --secret-string "YOUR_BOT_TOKEN"
 ```
 
 ### 3. Deploy the Stack
 
 ```bash
-sam sync
+sam build
+sam deploy --guided
 ```
 
 ### 4. Register the Telegram Webhook
@@ -174,13 +174,37 @@ sam sync
 ```bash
 WEBHOOK_URL=$(aws cloudformation describe-stacks \
   --stack-name content-prep-agent \
-  --profile demo \
   --query 'Stacks[0].Outputs[?OutputKey==`WebhookUrl`].OutputValue' \
   --output text)
 
 curl -X POST "https://api.telegram.org/bot${YOUR_BOT_TOKEN}/setWebhook" \
   -H "Content-Type: application/json" \
   -d "{\"url\": \"${WEBHOOK_URL}\"}"
+```
+
+### 5. Add Allowed Telegram Users
+
+The bot uses username-based authorization. Only users registered in the DynamoDB table can interact with the bot. To add a user:
+
+```bash
+TABLE_NAME=$(aws cloudformation describe-stacks \
+  --stack-name content-prep-agent \
+  --query 'Stacks[0].Outputs[?OutputKey==`CallbackMappingTableName`].OutputValue' \
+  --output text)
+
+aws dynamodb put-item \
+  --table-name "$TABLE_NAME" \
+  --item '{"short_id": {"S": "user#yourtelegramusername"}}'
+```
+
+Replace `yourtelegramusername` with the Telegram username (lowercase, no `@` prefix).
+
+To remove a user:
+
+```bash
+aws dynamodb delete-item \
+  --table-name "$TABLE_NAME" \
+  --key '{"short_id": {"S": "user#yourtelegramusername"}}'
 ```
 
 ## Usage
@@ -197,7 +221,7 @@ You can also reply directly to any phase output message with feedback text (revi
 
 ```
 ├── template.yaml                 # SAM template
-├── samconfig.toml                # SAM config (profile=demo)
+├── samconfig.toml                # SAM config
 ├── layers/strands/               # Shared strands-agents layer
 ├── src/
 │   ├── orchestrator/             # Durable function orchestrator
@@ -218,7 +242,7 @@ You can also reply directly to any phase output message with feedback text (revi
 
 ## Configuration
 
-The stack uses the `demo` AWS profile (configured in `samconfig.toml`).
+Configure your AWS profile and region in `samconfig.toml`.
 
 The Telegram bot token is resolved at deploy time from Secrets Manager (`content-prep-agent/telegram-bot-token`).
 

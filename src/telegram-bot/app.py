@@ -38,7 +38,7 @@ def handler(event, context):
     """Main Lambda handler that routes Telegram webhook events.
 
     Parses the Telegram update from the API Gateway event body and routes
-    based on update type.
+    based on update type. Performs username-based auth check before processing.
     """
     body = event.get("body", "{}")
     if isinstance(body, str):
@@ -47,6 +47,12 @@ def handler(event, context):
         update = body
 
     logger.info("Received Telegram update: %s", json.dumps(update))
+
+    # Username-based authorization
+    username = _extract_username(update)
+    if not username or not _is_allowed_user(username):
+        logger.warning("Denied: username=%s", username)
+        return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
     if "callback_query" in update:
         _handle_callback_query(update["callback_query"])
@@ -197,6 +203,22 @@ def _lookup_callback_id(short_id):
     if item:
         return item["callback_id"]
     return None
+
+
+def _extract_username(update: dict) -> str | None:
+    """Extract Telegram username from a webhook update."""
+    if "message" in update:
+        return update["message"].get("from", {}).get("username")
+    if "callback_query" in update:
+        return update["callback_query"].get("from", {}).get("username")
+    return None
+
+
+def _is_allowed_user(username: str) -> bool:
+    """Check if username exists in the allowed users table."""
+    table = _dynamodb.Table(os.environ["CALLBACK_MAPPING_TABLE"])
+    resp = table.get_item(Key={"short_id": f"user#{username.lower()}"})
+    return "Item" in resp
 
 
 # --- Helper functions ---

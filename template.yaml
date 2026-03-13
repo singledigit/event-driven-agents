@@ -14,20 +14,6 @@ Globals:
       - !Ref StrandsLayer
 
 Resources:
-  # ---- API Gateway ----
-  TelegramApi:
-    Type: AWS::Serverless::Api
-    Properties:
-      StageName: Prod
-      Auth:
-        DefaultAuthorizer: TelegramAuthorizer
-        Authorizers:
-          TelegramAuthorizer:
-            FunctionArn: !GetAtt TelegramAuthorizerFunction.Arn
-            FunctionPayloadType: REQUEST
-            Identity:
-              ReauthorizeEvery: 0
-
   # ---- Shared Strands Layer ----
   StrandsLayer:
     Type: AWS::Serverless::LayerVersion
@@ -120,22 +106,6 @@ Resources:
           CALLBACK_MAPPING_TABLE: !Ref CallbackMappingTable
           PUB_VER: 20
 
-  # ---- Telegram Authorizer ----
-  TelegramAuthorizerFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      CodeUri: src/telegram-authorizer/
-      Handler: app.handler
-      Timeout: 10
-      MemorySize: 128
-      Layers: []
-      Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref CallbackMappingTable
-      Environment:
-        Variables:
-          CALLBACK_MAPPING_TABLE: !Ref CallbackMappingTable
-
   # ---- Telegram Bot ----
   TelegramBotFunction:
     Type: AWS::Serverless::Function
@@ -148,7 +118,6 @@ Resources:
         Webhook:
           Type: Api
           Properties:
-            RestApiId: !Ref TelegramApi
             Path: /webhook
             Method: POST
       Policies:
@@ -282,10 +251,13 @@ Resources:
 Outputs:
   WebhookUrl:
     Description: Telegram webhook URL
-    Value: !Sub https://${TelegramApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/webhook
+    Value: !Sub https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/webhook
   OrchestratorFunctionArn:
     Description: Orchestrator function ARN
     Value: !GetAtt OrchestratorFunction.Arn
   OrchestratorAliasArn:
     Description: Orchestrator alias ARN (use this for durable invocations)
     Value: !Ref OrchestratorFunction.Alias
+  CallbackMappingTableName:
+    Description: DynamoDB table name for callback mappings and user authorization
+    Value: !Ref CallbackMappingTable
