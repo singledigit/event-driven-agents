@@ -6,14 +6,35 @@ talking points, estimated duration, and narrative arc.
 """
 
 import json
-import re
-import traceback
+from typing import Optional
 
 from botocore.config import Config as BotocoreConfig
+from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models import BedrockModel
+from strands.types.exceptions import StructuredOutputException
 
 BOTO_CONFIG = BotocoreConfig(read_timeout=600, retries={"max_attempts": 0})
+
+
+# ---- Pydantic output models ----
+
+
+class OutlineSection(BaseModel):
+    """A single section in the video outline."""
+
+    heading: str = Field(min_length=1, description="Section heading")
+    talking_points: list[str] = Field(min_length=1, description="Key talking points for this section")
+    demo_segment: Optional[str] = Field(default=None, description="Demo segment identifier, or null if no demo")
+
+
+class OutlineOutput(BaseModel):
+    """Structured video outline output."""
+
+    title: str = Field(min_length=1, description="Descriptive video title")
+    sections: list[OutlineSection] = Field(min_length=1, description="Ordered list of outline sections")
+    estimated_duration: str = Field(min_length=1, description="Rough time estimate for the full video")
+    narrative_arc: str = Field(min_length=1, description="Description of the narrative flow")
 
 
 SYSTEM_PROMPT = """You are a video outline agent for a content preparation pipeline.
@@ -21,35 +42,12 @@ SYSTEM_PROMPT = """You are a video outline agent for a content preparation pipel
 Your job is to create a structured, compelling video outline from research material. The outline should provide a clear narrative arc suitable for long-form video content.
 
 For each request, you must:
-1. Create a descriptive **title** for the video.
-2. Define **sections** — each with a heading, key talking points, and optionally a demo segment identifier if the section involves a live demonstration.
-3. Provide an **estimated_duration** — a rough time estimate for the full video (e.g., "15-20 minutes").
-4. Describe the **narrative_arc** — a brief description of how the video flows from introduction through to conclusion.
+1. Create a descriptive title for the video.
+2. Define sections — each with a heading, key talking points, and optionally a demo segment identifier if the section involves a live demonstration.
+3. Provide an estimated_duration — a rough time estimate for the full video (e.g., "15-20 minutes").
+4. Describe the narrative_arc — a brief description of how the video flows from introduction through to conclusion.
 
-You MUST respond with ONLY a valid JSON object in this exact format:
-{
-  "title": "<descriptive video title>",
-  "sections": [
-    {
-      "heading": "<section heading>",
-      "talking_points": ["<point 1>", "<point 2>", ...],
-      "demo_segment": "<demo segment identifier or null if no demo>"
-    },
-    ...
-  ],
-  "estimated_duration": "<estimated duration string>",
-  "narrative_arc": "<description of the narrative flow>"
-}
-
-Rules:
-- title must be non-empty and descriptive.
-- sections must contain at least one section.
-- Each section must have a non-empty "heading" and a non-empty "talking_points" list.
-- "demo_segment" is optional and should be null or omitted if the section has no demo.
-- estimated_duration must be a non-empty string.
-- narrative_arc must be a non-empty string describing the overall flow.
-- Organize sections to support a logical narrative flow suitable for long-form video.
-- Do not include any text outside the JSON object."""
+Organize sections to support a logical narrative flow suitable for long-form video."""
 
 
 def create_agent() -> Agent:
@@ -58,9 +56,12 @@ def create_agent() -> Agent:
     Returns:
         A Strands Agent using Claude Sonnet 4 with the outline system prompt.
     """
-    model = BedrockModel(model_id="us.anthropic.claude-sonnet-4-20250514-v1:0", streaming=False, boto_client_config=BOTO_CONFIG)
+    model = BedrockModel(
+        model_id="us.anthropic.claude-sonnet-4-20250514-v1:0",
+        streaming=False,
+        boto_client_config=BOTO_CONFIG,
+    )
     return Agent(model=model, system_prompt=SYSTEM_PROMPT)
-
 
 
 def _build_prompt(phase_input: dict) -> str:
@@ -104,75 +105,6 @@ def _build_prompt(phase_input: dict) -> str:
     return "\n\n".join(prompt_parts)
 
 
-def _parse_outline_output(result) -> dict:
-    """Parse the agent response into an OutlineOutput-compatible dict.
-
-    Extracts JSON from the agent's text output and validates required fields.
-
-    Args:
-        result: The result object returned by the Strands Agent.
-
-    Returns:
-        A dict matching the OutlineOutput schema.
-
-    Raises:
-        ValueError: If the response cannot be parsed or is missing required fields.
-    """
-    try:
-        text = str(result)
-    except Exception as exc:
-        raise ValueError(f"Failed to read agent response: {exc}") from exc
-
-    json_match = re.search(r"\{[\s\S]*\}", text)
-    if not json_match:
-        raise ValueError(f"No JSON found in agent response: {text!r}")
-
-    try:
-        data = json.loads(json_match.group())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in agent response: {exc}") from exc
-
-    # Validate required fields
-    title = data.get("title", "")
-    if not title or not isinstance(title, str):
-        raise ValueError("Outline output 'title' must be a non-empty string")
-
-    sections = data.get("sections", [])
-    if not isinstance(sections, list) or len(sections) == 0:
-        raise ValueError("Outline output 'sections' must be a non-empty list")
-    for section in sections:
-        if not isinstance(section, dict):
-            raise ValueError("Each section must be a dict")
-        heading = section.get("heading", "")
-        if not heading or not isinstance(heading, str):
-            raise ValueError("Each section must have a non-empty 'heading' string")
-        talking_points = section.get("talking_points", [])
-        if not isinstance(talking_points, list) or len(talking_points) == 0:
-            raise ValueError("Each section must have a non-empty 'talking_points' list")
-
-    estimated_duration = data.get("estimated_duration", "")
-    if not estimated_duration or not isinstance(estimated_duration, str):
-        raise ValueError("Outline output 'estimated_duration' must be a non-empty string")
-
-    narrative_arc = data.get("narrative_arc", "")
-    if not narrative_arc or not isinstance(narrative_arc, str):
-        raise ValueError("Outline output 'narrative_arc' must be a non-empty string")
-
-    return {
-        "title": title,
-        "sections": [
-            {
-                "heading": s.get("heading", ""),
-                "talking_points": s.get("talking_points", []),
-                "demo_segment": s.get("demo_segment"),
-            }
-            for s in sections
-        ],
-        "estimated_duration": estimated_duration,
-        "narrative_arc": narrative_arc,
-    }
-
-
 def run(phase_input: dict) -> dict:
     """Execute the outline agent with the given phase input.
 
@@ -186,8 +118,9 @@ def run(phase_input: dict) -> dict:
     """
     agent = create_agent()
     prompt = _build_prompt(phase_input)
-    result = agent(prompt)
-    return _parse_outline_output(result)
+    result = agent(prompt, structured_output_model=OutlineOutput)
+    output: OutlineOutput = result.structured_output
+    return output.model_dump()
 
 
 def handler(event, context):
@@ -200,7 +133,7 @@ def handler(event, context):
 
     try:
         result = run(event)
-    except Exception as exc:
+    except (StructuredOutputException, Exception) as exc:
         if callback_id:
             _send_callback(callback_id, {"_error": True, "message": str(exc)})
         raise RuntimeError(f"Outline agent failed: {exc}") from exc
@@ -214,6 +147,7 @@ def handler(event, context):
 def _send_callback(callback_id: str, result: dict) -> None:
     """Send result back to the orchestrator via durable execution callback."""
     import boto3
+
     client = boto3.client("lambda")
     client.send_durable_execution_callback_success(
         CallbackId=callback_id,

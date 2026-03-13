@@ -84,3 +84,38 @@ def upload_artifact(run_id: str, phase: str, output: dict) -> str:
     )
 
     return url
+
+
+def upload_summary(run_id: str, topic: str, phase_outputs: dict) -> str:
+    """Upload a combined summary of all phase outputs as a single markdown file.
+
+    Args:
+        run_id: The pipeline run ID.
+        topic: The pipeline topic.
+        phase_outputs: Dict mapping phase name strings to output dicts.
+
+    Returns:
+        A presigned URL valid for 7 days.
+    """
+    bucket = os.environ["ARTIFACT_BUCKET"]
+    key = f"{run_id}/summary.md"
+
+    sections = [f"# Content Prep Summary\n", f"**Topic:** {topic}\n", f"**Run ID:** {run_id}\n", "---\n"]
+    for phase, output in phase_outputs.items():
+        sections.append(_output_to_markdown(phase, output))
+        sections.append("\n---\n")
+
+    markdown = "\n".join(sections)
+
+    _s3_client.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=markdown.encode("utf-8"),
+        ContentType="text/markdown; charset=utf-8",
+    )
+
+    return _s3_client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=PRESIGN_EXPIRY,
+    )

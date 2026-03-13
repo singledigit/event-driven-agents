@@ -6,14 +6,43 @@ with code, comments, dependencies, and setup instructions.
 """
 
 import json
-import re
-import traceback
 
 from botocore.config import Config as BotocoreConfig
+from pydantic import BaseModel, Field, model_validator
 from strands import Agent
 from strands.models import BedrockModel
+from strands.types.exceptions import StructuredOutputException
 
 BOTO_CONFIG = BotocoreConfig(read_timeout=600, retries={"max_attempts": 0})
+
+
+# ---- Pydantic output models ----
+
+
+class DemoEntry(BaseModel):
+    """A single demo code segment."""
+
+    segment_id: str = Field(min_length=1, description="Matching segment identifier from the outline")
+    title: str = Field(min_length=1, description="Descriptive title for this demo")
+    code: str = Field(min_length=1, description="Complete working code")
+    language: str = Field(min_length=1, description="Programming language")
+    comments: str = Field(min_length=1, description="Explanation of what the code does")
+    dependencies: list[str] = Field(default_factory=list, description="External dependencies required")
+    setup_instructions: str = Field(default="", description="How to install and configure dependencies")
+
+    @model_validator(mode="after")
+    def check_setup_when_deps(self):
+        if self.dependencies and not self.setup_instructions:
+            raise ValueError(
+                "setup_instructions is required when dependencies are specified"
+            )
+        return self
+
+
+class DemoCodeOutput(BaseModel):
+    """Structured demo code output."""
+
+    demos: list[DemoEntry] = Field(description="List of demo code segments")
 
 
 SYSTEM_PROMPT = """You are a demo code generation agent for a video content preparation pipeline.
@@ -22,39 +51,13 @@ Your job is to generate working, well-commented demo code for each demo segment 
 
 For each request, you must:
 1. Identify all demo segments from the provided outline.
-2. For each demo segment, generate a complete **code** example that demonstrates the concept.
-3. Include clear **comments** explaining each step for the viewer.
-4. Specify the programming **language** used.
-5. List any external **dependencies** required to run the code.
-6. If dependencies are required, provide **setup_instructions** for installing and configuring them.
+2. For each demo segment, generate a complete code example that demonstrates the concept.
+3. Include clear comments explaining each step for the viewer.
+4. Specify the programming language used.
+5. List any external dependencies required to run the code.
+6. If dependencies are required, provide setup_instructions for installing and configuring them.
 
-You MUST respond with ONLY a valid JSON object in this exact format:
-{
-  "demos": [
-    {
-      "segment_id": "<matching segment identifier from the outline>",
-      "title": "<descriptive title for this demo>",
-      "code": "<complete working code>",
-      "language": "<programming language>",
-      "comments": "<explanation of what the code does and key points to highlight>",
-      "dependencies": ["<dep1>", "<dep2>", ...],
-      "setup_instructions": "<how to install and configure dependencies>"
-    },
-    ...
-  ]
-}
-
-Rules:
-- Each demo must have a non-empty "segment_id" matching an outline demo segment.
-- Each demo must have a non-empty "title".
-- Each demo must have non-empty "code" that is functional and ready to run.
-- Each demo must have non-empty "comments" explaining the code.
-- "language" must be a non-empty string identifying the programming language.
-- "dependencies" is a list of strings (can be empty if no external deps needed).
-- If "dependencies" is non-empty, "setup_instructions" MUST also be non-empty.
-- If "dependencies" is empty, "setup_instructions" can be an empty string.
-- Code should be well-structured and suitable for live demonstration.
-- Do not include any text outside the JSON object."""
+Code should be well-structured and suitable for live demonstration."""
 
 
 def create_agent() -> Agent:
@@ -63,7 +66,11 @@ def create_agent() -> Agent:
     Returns:
         A Strands Agent using Claude Sonnet 4.5 with the demo code system prompt.
     """
-    model = BedrockModel(model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0", streaming=False, boto_client_config=BOTO_CONFIG)
+    model = BedrockModel(
+        model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        streaming=False,
+        boto_client_config=BOTO_CONFIG,
+    )
     return Agent(model=model, system_prompt=SYSTEM_PROMPT)
 
 
@@ -113,94 +120,6 @@ def _build_prompt(phase_input: dict) -> str:
     return "\n\n".join(prompt_parts)
 
 
-def _parse_demo_code_output(result) -> dict:
-    """Parse the agent response into a DemoCodeOutput-compatible dict.
-
-    Extracts JSON from the agent's text output and validates required fields.
-
-    Args:
-        result: The result object returned by the Strands Agent.
-
-    Returns:
-        A dict matching the DemoCodeOutput schema.
-
-    Raises:
-        ValueError: If the response cannot be parsed or is missing required fields.
-    """
-    try:
-        text = str(result)
-    except Exception as exc:
-        raise ValueError(f"Failed to read agent response: {exc}") from exc
-
-    json_match = re.search(r"\{[\s\S]*\}", text)
-    if not json_match:
-        raise ValueError(f"No JSON found in agent response: {text!r}")
-
-    try:
-        data = json.loads(json_match.group())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in agent response: {exc}") from exc
-
-    demos = data.get("demos", [])
-    if not isinstance(demos, list):
-        raise ValueError("Demo code output 'demos' must be a list")
-
-    validated_demos = []
-    for i, demo in enumerate(demos):
-        if not isinstance(demo, dict):
-            raise ValueError(f"Demo entry {i} must be a dict")
-
-        segment_id = demo.get("segment_id", "")
-        if not segment_id or not isinstance(segment_id, str):
-            raise ValueError(f"Demo entry {i} must have a non-empty 'segment_id'")
-
-        title = demo.get("title", "")
-        if not title or not isinstance(title, str):
-            raise ValueError(f"Demo entry {i} must have a non-empty 'title'")
-
-        code = demo.get("code", "")
-        if not code or not isinstance(code, str):
-            raise ValueError(f"Demo entry {i} must have non-empty 'code'")
-
-        language = demo.get("language", "")
-        if not language or not isinstance(language, str):
-            raise ValueError(f"Demo entry {i} must have a non-empty 'language'")
-
-        comments = demo.get("comments", "")
-        if not comments or not isinstance(comments, str):
-            raise ValueError(f"Demo entry {i} must have non-empty 'comments'")
-
-        dependencies = demo.get("dependencies", [])
-        if not isinstance(dependencies, list):
-            raise ValueError(f"Demo entry {i} 'dependencies' must be a list")
-
-        setup_instructions = demo.get("setup_instructions", "")
-        if not isinstance(setup_instructions, str):
-            raise ValueError(
-                f"Demo entry {i} 'setup_instructions' must be a string"
-            )
-
-        # If dependencies is non-empty, setup_instructions must also be non-empty
-        if dependencies and not setup_instructions:
-            raise ValueError(
-                f"Demo entry {i} has non-empty 'dependencies' but empty "
-                f"'setup_instructions'. Setup instructions are required when "
-                f"dependencies are specified."
-            )
-
-        validated_demos.append({
-            "segment_id": segment_id,
-            "title": title,
-            "code": code,
-            "language": language,
-            "comments": comments,
-            "dependencies": dependencies,
-            "setup_instructions": setup_instructions,
-        })
-
-    return {"demos": validated_demos}
-
-
 def run(phase_input: dict) -> dict:
     """Execute the demo code agent with the given phase input.
 
@@ -213,8 +132,9 @@ def run(phase_input: dict) -> dict:
     """
     agent = create_agent()
     prompt = _build_prompt(phase_input)
-    result = agent(prompt)
-    return _parse_demo_code_output(result)
+    result = agent(prompt, structured_output_model=DemoCodeOutput)
+    output: DemoCodeOutput = result.structured_output
+    return output.model_dump()
 
 
 def handler(event, context):
@@ -227,7 +147,7 @@ def handler(event, context):
 
     try:
         result = run(event)
-    except Exception as exc:
+    except (StructuredOutputException, Exception) as exc:
         if callback_id:
             _send_callback(callback_id, {"_error": True, "message": str(exc)})
         raise RuntimeError(f"Demo code agent failed: {exc}") from exc
@@ -241,6 +161,7 @@ def handler(event, context):
 def _send_callback(callback_id: str, result: dict) -> None:
     """Send result back to the orchestrator via durable execution callback."""
     import boto3
+
     client = boto3.client("lambda")
     client.send_durable_execution_callback_success(
         CallbackId=callback_id,
