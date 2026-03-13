@@ -13,13 +13,14 @@ from aws_durable_execution_sdk_python import (
     DurableContext,
     StepContext,
 )
-from aws_durable_execution_sdk_python.config import Duration, WaitForCallbackConfig
+from aws_durable_execution_sdk_python.config import Duration, StepConfig, StepSemantics, WaitForCallbackConfig
+from aws_durable_execution_sdk_python.exceptions import CallbackError
 
 from models import Phase, PipelineRun, TaskClassification
 from task_router import classify_task, ClassificationError
 from phase_runner import invoke_phase_agent_async
 from telegram_notifier import notify_telegram, notify_telegram_info, send_approval_mode_prompt
-from artifact_store import upload_artifact
+from artifact_store import upload_artifact, upload_summary
 
 
 # Ordered pipeline phases
@@ -76,14 +77,40 @@ def create_pipeline_run_step(step_ctx: StepContext, chat_id: str, topic: str, sc
 
 @durable_step
 def send_telegram_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, callback_id: str = "", artifact_url: str = "") -> None:
-    """Send a message to Telegram. Reusable for all notifications."""
+    """Send a message to Telegram. Reusable for all notifications.
+
+    Uses AT_MOST_ONCE_PER_RETRY semantics because Telegram sends are not
+    idempotent — duplicate messages would confuse the user.
+    """
     notify_telegram(chat_id=chat_id, phase=phase, output=output, callback_id=callback_id, artifact_url=artifact_url)
 
 
 @durable_step
 def send_telegram_info_step(step_ctx: StepContext, chat_id: str, phase: str, output: dict, artifact_url: str = "") -> None:
-    """Send phase output to Telegram without approval buttons (auto-approve mode)."""
+    """Send phase output to Telegram without approval buttons (auto-approve mode).
+
+    Uses AT_MOST_ONCE_PER_RETRY semantics because Telegram sends are not
+    idempotent — duplicate messages would confuse the user.
+    """
     notify_telegram_info(chat_id=chat_id, phase=phase, output=output, artifact_url=artifact_url)
+
+
+@durable_step
+def upload_artifact_step(step_ctx: StepContext, run_id: str, phase: str, output: dict) -> str:
+    """Upload phase output as markdown to S3 and return a presigned URL."""
+    return upload_artifact(run_id=run_id, phase=phase, output=output)
+
+
+@durable_step
+def upload_summary_step(step_ctx: StepContext, run_id: str, topic: str, phase_outputs: dict) -> str:
+    """Upload combined summary of all phase outputs and return a presigned URL."""
+    return upload_summary(run_id=run_id, topic=topic, phase_outputs=phase_outputs)
+
+
+# Step config for non-idempotent Telegram sends
+_TELEGRAM_STEP_CONFIG = StepConfig(
+    step_semantics=StepSemantics.AT_MOST_ONCE_PER_RETRY,
+)
 
 
 # ---- Pure helpers (deterministic, no side effects) ----
@@ -129,7 +156,14 @@ def _invoke_agent_and_wait(context: DurableContext, phase: str, phase_input: dic
             name=wait_name,
             config=WaitForCallbackConfig(timeout=Duration.from_hours(1)),
         )
-    except Exception:
+    except CallbackError as error:
+        if error.error_type == "Timeout":
+            context.logger.warn(f"Agent callback timed out for phase '{phase}' (iteration {iteration})")
+        else:
+            context.logger.error(f"Agent callback failed for phase '{phase}': {error}")
+        return {"_error": True, "phase": phase, "error_type": getattr(error, "error_type", "unknown")}
+    except Exception as exc:
+        context.logger.error(f"Unexpected error waiting for phase '{phase}': {exc}")
         return {"_error": True, "phase": phase}
 
     if isinstance(output, str):
@@ -147,10 +181,13 @@ def handler(event: dict, context: DurableContext) -> dict:
     chat_id = event.get("chat_id", "")
     user_message = event.get("user_message", "")
 
+    context.logger.info(f"Pipeline started for chat_id={chat_id}")
+
     # Step 1: Classify the task
     classify_result = context.step(classify_task_step(user_message))
 
     if not classify_result["ok"]:
+        context.logger.info(f"Task unclassifiable: {classify_result['reason']}")
         context.step(send_telegram_step(
             chat_id=chat_id,
             phase="clarification",
@@ -159,7 +196,7 @@ def handler(event: dict, context: DurableContext) -> dict:
                            "Please send a new message with a clearer description of "
                            "what you'd like to create content about.",
             },
-        ))
+        ), config=_TELEGRAM_STEP_CONFIG)
         return {"status": "unclassifiable", "reason": classify_result["reason"]}
 
     cr = classify_result["result"]
@@ -178,6 +215,8 @@ def handler(event: dict, context: DurableContext) -> dict:
     run_id = run["run_id"]
     start_phase = Phase(run["start_phase"])
 
+    context.logger.info(f"Pipeline run created: run_id={run_id}, topic={classification.topic}, start_phase={start_phase.value}")
+
     # Step 3: Send pipeline confirmation and ask for approval mode
     context.step(send_telegram_step(
         chat_id=chat_id,
@@ -188,7 +227,7 @@ def handler(event: dict, context: DurableContext) -> dict:
             "start_phase": start_phase.value,
             "scope": classification.scope,
         },
-    ))
+    ), config=_TELEGRAM_STEP_CONFIG)
 
     # Step 3b: Wait for user to choose approval mode
     def _send_mode_prompt(callback_id: str, ctx):
@@ -205,16 +244,18 @@ def handler(event: dict, context: DurableContext) -> dict:
 
     auto_approve = mode_result.get("mode") == "auto"
 
+    context.logger.info(f"Approval mode selected: {'auto' if auto_approve else 'review'}")
+
     if auto_approve:
         context.step(send_telegram_step(
             chat_id=chat_id, phase="status",
             output={"message": "⏩ Auto-approve enabled. All phases will run back-to-back. Results will be sent as they complete."},
-        ))
+        ), config=_TELEGRAM_STEP_CONFIG)
     else:
         context.step(send_telegram_step(
             chat_id=chat_id, phase="status",
             output={"message": "🔍 Review mode. You'll approve each phase before the next one starts."},
-        ))
+        ), config=_TELEGRAM_STEP_CONFIG)
 
     # Step 4: Execute phases in sequence
     start_idx = PHASE_SEQUENCE.index(start_phase)
@@ -227,16 +268,19 @@ def handler(event: dict, context: DurableContext) -> dict:
         phase_input = _build_phase_input(phase, classification, phase_outputs)
         iteration = 0
 
+        context.logger.info(f"Starting phase: {phase.value}")
+
         # Run the agent async — it calls back when done
         output = _invoke_agent_and_wait(context, phase.value, phase_input)
         if output is None or (isinstance(output, dict) and output.get("_error")):
+            context.logger.error(f"Phase '{phase.value}' failed")
             context.step(send_telegram_step(
                 chat_id=chat_id, phase=phase.value,
                 output={
                     "status": "failed", "run_id": run_id, "phase": phase.value,
                     "message": f"Phase '{phase.value}' failed. Pipeline {run_id} stopped.",
                 },
-            ))
+            ), config=_TELEGRAM_STEP_CONFIG)
             return {
                 "run_id": run_id, "status": "failed",
                 "failed_phase": phase.value,
@@ -244,16 +288,15 @@ def handler(event: dict, context: DurableContext) -> dict:
             }
 
         # Upload artifact to S3 and get presigned URL
-        artifact_url = context.step(
-            func=lambda step_ctx, _rid=run_id, _p=phase.value, _o=output: upload_artifact(run_id=_rid, phase=_p, output=_o),
-            name=f"{phase.value}/upload-artifact",
-        )
+        artifact_url = context.step(upload_artifact_step(
+            run_id=run_id, phase=phase.value, output=output,
+        ))
 
         # Auto-approve path: send output without buttons, move to next phase
         if auto_approve:
             context.step(send_telegram_info_step(
                 chat_id=chat_id, phase=phase.value, output=output, artifact_url=artifact_url,
-            ))
+            ), config=_TELEGRAM_STEP_CONFIG)
             phase_outputs[phase] = output
             current_idx += 1
 
@@ -263,12 +306,12 @@ def handler(event: dict, context: DurableContext) -> dict:
                 context.step(send_telegram_step(
                     chat_id=chat_id, phase="status",
                     output={"message": f"Starting {next_label}..."},
-                ))
+                ), config=_TELEGRAM_STEP_CONFIG)
             else:
                 context.step(send_telegram_step(
                     chat_id=chat_id, phase="status",
                     output={"message": f"🎉 All phases complete! Pipeline {run_id} finished."},
-                ))
+                ), config=_TELEGRAM_STEP_CONFIG)
             continue
 
         # Human review loop
@@ -293,6 +336,7 @@ def handler(event: dict, context: DurableContext) -> dict:
             action = callback_result.get("action", "approve")
 
             if action == "approve":
+                context.logger.info(f"Phase '{phase.value}' approved")
                 phase_outputs[phase] = output
                 current_idx += 1
 
@@ -303,23 +347,25 @@ def handler(event: dict, context: DurableContext) -> dict:
                     context.step(send_telegram_step(
                         chat_id=chat_id, phase="status",
                         output={"message": f"✅ {approved_label} approved. Starting {next_label}..."},
-                    ))
+                    ), config=_TELEGRAM_STEP_CONFIG)
                 else:
                     context.step(send_telegram_step(
                         chat_id=chat_id, phase="status",
                         output={"message": f"🎉 All phases complete! Pipeline {run_id} finished."},
-                    ))
+                    ), config=_TELEGRAM_STEP_CONFIG)
                 break
 
             elif action == "iterate":
                 feedback = callback_result.get("feedback", "")
                 iteration += 1
 
+                context.logger.info(f"Phase '{phase.value}' iteration {iteration} requested")
+
                 phase_label = phase.value.replace("_", " ").title()
                 context.step(send_telegram_step(
                     chat_id=chat_id, phase="status",
                     output={"message": f"🔄 Revising {phase_label} with your feedback..."},
-                ))
+                ), config=_TELEGRAM_STEP_CONFIG)
 
                 iterate_input = {
                     **phase_input,
@@ -328,13 +374,14 @@ def handler(event: dict, context: DurableContext) -> dict:
                 }
                 output = _invoke_agent_and_wait(context, phase.value, iterate_input, iteration=iteration)
                 if output is None or (isinstance(output, dict) and output.get("_error")):
+                    context.logger.error(f"Phase '{phase.value}' failed during revision {iteration}")
                     context.step(send_telegram_step(
                         chat_id=chat_id, phase=phase.value,
                         output={
                             "status": "failed", "run_id": run_id, "phase": phase.value,
                             "message": f"Phase '{phase.value}' failed during revision. Pipeline {run_id} stopped.",
                         },
-                    ))
+                    ), config=_TELEGRAM_STEP_CONFIG)
                     return {
                         "run_id": run_id, "status": "failed",
                         "failed_phase": phase.value,
@@ -342,20 +389,34 @@ def handler(event: dict, context: DurableContext) -> dict:
                     }
 
                 # Upload revised artifact
-                artifact_url = context.step(
-                    func=lambda step_ctx, _rid=run_id, _p=phase.value, _o=output: upload_artifact(run_id=_rid, phase=_p, output=_o),
-                    name=f"{phase.value}/upload-artifact-revision-{iteration}",
-                )
+                artifact_url = context.step(upload_artifact_step(
+                    run_id=run_id, phase=phase.value, output=output,
+                ))
 
             elif action == "go_back":
                 target = callback_result.get("target_phase", "")
                 target_phase = Phase(target)
+                context.logger.info(f"Going back from '{phase.value}' to '{target}'")
                 if target_phase in [p for p in phases_to_run[:current_idx]]:
                     current_idx = phases_to_run.index(target_phase)
                 break
 
+    # Step 5: Upload final summary and notify
+    context.logger.info(f"All phases complete, uploading summary for run_id={run_id}")
+    summary_outputs = {p.value: o for p, o in phase_outputs.items()}
+    summary_url = context.step(upload_summary_step(
+        run_id=run_id, topic=classification.topic, phase_outputs=summary_outputs,
+    ))
+
+    context.step(send_telegram_step(
+        chat_id=chat_id, phase="summary",
+        output={"message": "📋 Pipeline complete."},
+        artifact_url=summary_url,
+    ), config=_TELEGRAM_STEP_CONFIG)
+
     return {
         "run_id": run_id,
         "status": "completed",
-        "phase_outputs": {p.value: o for p, o in phase_outputs.items()},
+        "summary_url": summary_url,
+        "phase_outputs": summary_outputs,
     }
