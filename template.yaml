@@ -140,6 +140,7 @@ Resources:
       Environment:
         Variables:
           TELEGRAM_BOT_TOKEN: '{{resolve:secretsmanager:content-prep-agent/telegram-bot-token}}'
+          TELEGRAM_WEBHOOK_SECRET: '{{resolve:secretsmanager:content-prep-agent/telegram-webhook-secret}}'
           ORCHESTRATOR_FUNCTION_NAME: !Ref OrchestratorFunction.Alias
           CALLBACK_MAPPING_TABLE: !Ref CallbackMappingTable
 

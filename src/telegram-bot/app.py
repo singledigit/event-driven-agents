@@ -38,8 +38,18 @@ def handler(event, context):
     """Main Lambda handler that routes Telegram webhook events.
 
     Parses the Telegram update from the API Gateway event body and routes
-    based on update type. Performs username-based auth check before processing.
+    based on update type. Validates the secret token header, then performs
+    username-based auth check before processing.
     """
+    # Verify the request is actually from Telegram via the secret token header
+    headers = event.get("headers", {})
+    secret_token = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+    incoming_token = headers.get("X-Telegram-Bot-Api-Secret-Token") or headers.get("x-telegram-bot-api-secret-token", "")
+
+    if not secret_token or incoming_token != secret_token:
+        logger.warning("Rejected: invalid or missing webhook secret token")
+        return {"statusCode": 403, "body": json.dumps({"error": "Forbidden"})}
+
     body = event.get("body", "{}")
     if isinstance(body, str):
         update = json.loads(body)

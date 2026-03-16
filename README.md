@@ -154,12 +154,24 @@ The orchestrator names every durable operation for traceability:
 2. Send `/newbot` and follow the prompts to name your bot
 3. BotFather will give you a token — save this
 
-### 2. Store the Bot Token in Secrets Manager
+### 2. Store Secrets in Secrets Manager
+
+Store the bot token:
 
 ```bash
 aws secretsmanager create-secret \
   --name content-prep-agent/telegram-bot-token \
   --secret-string "YOUR_BOT_TOKEN"
+```
+
+Generate and store a webhook secret. This is a shared secret between Telegram and your bot Lambda — Telegram sends it in the `X-Telegram-Bot-Api-Secret-Token` header on every webhook request, and the Lambda rejects anything that doesn't match. Pick any string you like (1–256 characters, alphanumeric and `_-`):
+
+```bash
+WEBHOOK_SECRET=$(openssl rand -hex 32)
+
+aws secretsmanager create-secret \
+  --name content-prep-agent/telegram-webhook-secret \
+  --secret-string "$WEBHOOK_SECRET"
 ```
 
 ### 3. Deploy the Stack
@@ -172,15 +184,25 @@ sam deploy --guided
 ### 4. Register the Telegram Webhook
 
 ```bash
+BOT_TOKEN=$(aws secretsmanager get-secret-value \
+  --secret-id content-prep-agent/telegram-bot-token \
+  --query SecretString --output text)
+
 WEBHOOK_URL=$(aws cloudformation describe-stacks \
   --stack-name content-prep-agent \
   --query 'Stacks[0].Outputs[?OutputKey==`WebhookUrl`].OutputValue' \
   --output text)
 
-curl -X POST "https://api.telegram.org/bot${YOUR_BOT_TOKEN}/setWebhook" \
+WEBHOOK_SECRET=$(aws secretsmanager get-secret-value \
+  --secret-id content-prep-agent/telegram-webhook-secret \
+  --query SecretString --output text)
+
+curl -X POST "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   -H "Content-Type: application/json" \
-  -d "{\"url\": \"${WEBHOOK_URL}\"}"
+  -d "{\"url\": \"${WEBHOOK_URL}\", \"secret_token\": \"${WEBHOOK_SECRET}\"}"
 ```
+
+The `secret_token` tells Telegram to include an `X-Telegram-Bot-Api-Secret-Token` header on every webhook request. The bot Lambda checks this header and rejects requests that don't match — so random HTTP traffic hitting your API Gateway endpoint gets a 403 instead of being processed.
 
 ### 5. Add Allowed Telegram Users
 
@@ -244,13 +266,18 @@ You can also reply directly to any phase output message with feedback text (revi
 
 Configure your AWS profile and region in `samconfig.toml`.
 
-The Telegram bot token is resolved at deploy time from Secrets Manager (`content-prep-agent/telegram-bot-token`).
+Two secrets are resolved at deploy time from Secrets Manager:
+
+- `content-prep-agent/telegram-bot-token` — the bot token from BotFather
+- `content-prep-agent/telegram-webhook-secret` — shared secret for webhook request validation
 
 ## Troubleshooting
 
-**Bot doesn't respond:** Check the webhook — `curl https://api.telegram.org/bot${TOKEN}/getWebhookInfo`
+**Bot doesn't respond:** Check the webhook — `curl https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo`
 
-**Agent timeout:** Agents have a 15-minute Lambda timeout and 10-minute Bedrock read timeout. If an agent fails, the orchestrator's `wait_for_callback` times out after 1 hour and reports failure to Telegram.
+**Getting 403 Forbidden:** The bot Lambda validates the `X-Telegram-Bot-Api-Secret-Token` header on every request. If you see 403s, make sure the `secret_token` you passed to `setWebhook` matches the value in Secrets Manager (`content-prep-agent/telegram-webhook-secret`).
+
+**Agent timeout:** Agents have a 15-minute Lambda timeout and 10-minute Bedrock read timeout. If an agent fails, the orchestrator's `wait_for_callback` times out after 15 minutes and reports failure to Telegram.
 
 **Bedrock access denied:** Enable model access in the Bedrock console for us-west-2.
 
